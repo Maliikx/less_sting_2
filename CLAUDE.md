@@ -15,6 +15,12 @@ Internal Next.js 16 (App Router, React 19, TypeScript, Tailwind, react-hook-form
   `AiClient` syncs cooldowns and daily token counts through it (checked live: two instances share a cooldown).
   The lot-id duplicate cache in /api/ai/prepare stays a 30 s per-instance read cache of the main sheet on purpose (sheet = truth).
 - Function time limits apply: long jobs (probe, dead-check scan) run in small chunks driven by the browser or by cron with a cursor.
+- GOOGLE SHEETS QUOTA (live 2026-12-17, preparing 50 offers: "Quota exceeded ... 'Read requests per minute per user'", ~60
+  reads/min per service account): every LS_STATE get/set used to re-read the whole tab. Now (1) SheetStateStore and
+  SheetDefaultImageStore keep a short per-instance read cache (15 s / 30 s; own writes stay visible; other instances' writes
+  show up after the cache time); (2) the googleapis sheets client has a retryConfig (lib/sheetsRetry.ts): a 429 is waited out
+  (5, 10, 20, 30 s) for any method (nothing was written), 5xx / no answer retried only for reads. Checked against a fake
+  server with the real googleapis client (tests/sheetsRetry.test.ts).
 
 ## Sheet layout (first tab, row 1 headers)
 A LINK, B PRICE (number or xN), C EMPLOYEE, D TITLE (duplicate check), E NOTE, F CREATED_AT (Cairo time),
@@ -37,7 +43,99 @@ offers are offered for bulk deletion after confirmation. Reliability over speed:
 - "Blocked" or timed-out source pages are never treated as dead. Dead = two `not_found` results at least 24 h apart; stop the scan if an abnormal share is not_found.
 - Capacity target ~300 listings/day: keep tokens low (cascade, trim, cache), keep the provider chain.
 - Source adapters in `lib/sources`, destination adapters (GameBoost only for now).
-- **Eldorado is PARKED** (later: a second destination, not a source). Do not write Eldorado code.
+- **Eldorado (UN-PARKED by the user 2026-12-01): a second DESTINATION next to GameBoost.** Goals: list on Eldorado and/or
+  GameBoost from Batch listing; handle each site's game details; work around Eldorado's 5-image limit; handle each API's rules.
+  Facts (support.eldorado.gg/en/articles/16127288): verified sellers only; Client ID + Client secret (Dashboard > Seller API, max 2,
+  expire 1-365 days) -> POST https://www.eldorado.gg/api/authentication/seller/token JSON {clientId, clientSecret} -> 15-min
+  Bearer token; offers can be created/updated/paused/resumed/deleted; "What you can't do: ... Offer images"; NO TEST ENVIRONMENT
+  (every call is live). Account offers: title <= 160, description <= 2000, up to 5 images (JPEG/PNG/HEIC <= 10 MB), price in USD,
+  game-specific Offer Details. Order endpoints move to api/v1/... by 2026-12-11 (use v1 paths for anything new).
+  Swagger (eldorado.gg/swagger/seller/index.html) needs auth: fetched read-only via /eldorado (`lib/destinations/eldorado`).
+  Env: ELDORADO_CLIENT_ID, ELDORADO_CLIENT_SECRET (Vercel only). No offer code until the spec is read.
+  Login checked on the preview 2026-12-01: OK. Swagger JSON is 403 even WITH the API token (needs a browser login); /eldorado also
+  tries the newsletter's seller-api-eligibility / seller-api-docs endpoints (GET).
+  DECIDED (user 2026-12-01): Eldorado price = the SAME price/multiplier as GameBoost (USD), and the >= 150 round-up rule applies too.
+  SPEC RECEIVED 2026-12-01 (user pasted the Swagger JSON). Account offers: POST /api/v1/account-management/me/offers,
+  body { details: { offerTitle, mainOfferImage, offerImages[], description, guaranteedDeliveryTime (enum Minute5..Day100;
+  never Instant/Automated), pricing { quantity 1, minQuantity 1, pricePerUnit { amount, currency "USD" } }, hasOriginalEmail },
+  augmentedGame { gameId (string), category "Account", tradeEnvironmentId?, offerAttributes [{ id }] }, accountDeliveryDetails? (auto
+  delivery: never sent) }. No state field: a new offer is probably ACTIVE at once -> "draft" = create then PUT .../{id}/pause.
+  Also: PUT/DELETE .../me/offers/{id}, PUT .../{id}/pause|resume|price, GET .../me/offers?searchQuery= (duplicate/recovery lookup).
+  Images are URL objects {smallImage, largeImage, originalSizeImage}; there is NO upload endpoint, so whether outside links
+  (postimg, FunPay) are accepted is UNKNOWN until one live test. No game/attribute library endpoint in the spec: ids are learned
+  read-only from existing offers / the CSV template (/eldorado "Look at Eldorado data"). Spec marks a header `swagger:
+  "Swager request"` as required on every call (looks like a Swagger artifact; reads are tried without it first).
+  Built (pure, tested, NOT wired to any POST yet): lib/destinations/eldorado/offer.ts (buildAccountOffer: 160/2000 limits,
+  5 images, delivery time rounded UP, seller tag, rounded USD price), explore.ts + GET /api/eldorado/explore (read-only).
+  FOUND 2026-12-02 (user's own manual test offer, game 73 = Raid Shadow Legends, + public listing read from the container):
+  images on EVERY offer are Eldorado-hosted FILE NAMES ("<userId>_Offer_<time>_<n>Small.png"), uploaded via the website; main image
+  + up to 4 offerImages. Game details come back as `attributes`: Select (field id e.g. raid-shadow-legends-level, value id
+  level-05) and Numeric (raid-level-numeric, value, units). The public listing needs category=Account with gameId.
+  (2026-12-02 testing phase: every Eldorado offer was paused at once.) CHANGED BY USER 2026-12-03: Eldorado follows the same
+  "Create as draft / List immediately" choice as GameBoost: draft = created then PAUSED (EldoradoClient.create(body, pause));
+  List immediately = left on sale (result.listed). /auto has a yellow "Eldorado:" box with List now (resume) / Pause for
+  created Eldorado offers (confirmation; POST /api/eldorado/pause {offerId, action}).
+  /eldorado: Pause button for our Active offers (confirm) + one "test offer" form (create -> pause -> read back) to learn
+  whether outside image links / reused Eldorado file names / which attribute shape are accepted.
+  Test 2026-12-02: create without details -> 400 "Required attribute 'Energy' is not set." (details are required per game).
+  USER (2026-12-02): Eldorado must work like GameBoost: employee enters ONLY link + price + seller, the app does the rest.
+  FOUND in Eldorado's own website code (public, checked live): GET /api/library?locale=en (all games; Account games by
+  gameName/synonymNames), GET /api/library/{gameId}/Account/attributes/offers?locale=en (details: Numeric min/max/units/
+  isRequired, Select selectValues/isMultiselect/isRequired). The website sends offerAttributes as
+  [{ id, type: "Select", values: [valueId] } | { id, type: "Numeric", value }], and uploads images with
+  POST /api/files/me/Offer (multipart field "image") -> stored image object. UNVERIFIED: whether that upload accepts the
+  Seller API token (support says "can't: offer images"); if refused, the row fails with the HTTP status (no guessing).
+  BUILT: /auto "Publish to: GameBoost | Eldorado | Both" (lib/auto/rows.ts publishTargets; the two sites are tracked separately
+  per row). POST /api/auto/eldorado -> publishToEldorado (lib/destinations/eldorado/destination.ts): game = remembered pick
+  (LS_STATE gamemap:eldorado:<funpayCategoryId>) or exact name/synonym match, else the row asks once (dropdown);
+  duplicate = same title among our Eldorado offers (not created again); details filled from the FunPay params
+  (library.ts fillAttributes: numbers converted to K/M, list option from the number's range or matching text; required and
+  missing -> lowest value, reported); first 5 images downloaded and uploaded; create -> pause; logged to the sheet's OWN tab
+  ELDORADO (env ELDORADO_SHEET_TAB; LINK|PRICE|EMPLOYEE|TITLE|NOTE|CREATED_AT|ELD_OFFER_ID|ELD_STATUS|GAME).
+  Library/details are cached per instance for 1 h (a read cache only).
+  USER (2026-12-02): offers must be PREPARED to Eldorado's requirements too, mainly the game details; UI colours: Eldorado =
+  YELLOW, GameBoost = BLUE. BUILT: when Eldorado/Both is chosen, /auto calls POST /api/eldorado/prepare (public library only,
+  no login) per row -> row.eldoradoPrep { game, specs, attributes, defaulted } (prepareForEldorado). The row details show a
+  yellow "Eldorado" panel: Eldorado's checks (lib/auto/eldoradoChecks.ts: details valid, lowest-value ones, title > 160,
+  description > 2000, > 5 images, delivery mapped to the next longer option, no images) and EVERY detail of the game as an
+  editor (number box / option list; required *, defaulted ones orange). The Game column shows the GameBoost game in blue and
+  the Eldorado game in yellow (or a one-time picker). Only rows with eldoradoPrep ok can go to Eldorado; Publish sends the
+  reviewed details and the server re-checks them against Eldorado's current spec (validateAttributes) before creating.
+  LIVE 2026-12-02: the image upload WORKS with the Seller API token. POST /api/files/me/Offer answers
+  { localPaths: ["/offerimages/<f>Small.jpeg", "/offerimages/<f>Large.jpeg", "/offerimages/<f>Original.jpeg"] }; offers store the
+  bare file names (uploadedImage() strips the folder). USER: Eldorado account offers only offer delivery 20 minutes or 1 day ->
+  own setting on /auto (yellow, next to Publish to; default 1 day; server accepts only Minute20/Day1), independent of the
+  GameBoost delivery time.
+  LIVE TEST 2026-12-03 (11 offers: 8 Apex Legends, 3 Brawl Stars, read from the container): all pages read; Eldorado game matched
+  for all (Apex 33, Brawl Stars 56). Found + fixed: (1) album links written without https ("imgur.com/a/k5dmYEB") were missed
+  (externalMediaLinks); (2) Eldorado details were mostly lowest values because FunPay params are thin -> fillAttributes also
+  reads the title/description ("354 Legendary Skins", "10 Heirlooms", "Level 636"; same line; only when every mention agrees;
+  plain-space thousands are NOT joined) and pairs list/number details by base name ("Heirloom" ~ "Heirloom Count");
+  range gaps ("10K-19K" / "20K-29K") go to the lower option. Still lowest value (not on the page): Exotic Shards; Brawl Stars
+  Gems/Buffies/Skins/Rank/Hypercharge ("29 HYPERS" is not matched: no synonyms).
+  USER: imgur screenshots ARE used for Eldorado (downloaded + uploaded; GameBoost keeps the imgur flag): prepare keeps
+  `imgurUrls` (page + linked imgur albums); rows.ts eldoradoImages/eldoradoBlockers/canEldoradoRow: an imgur-only offer or one
+  without a GameBoost game can still go to Eldorado (eldoradoItemOf; the server request accepts no GameBoost game / imgur).
+  /api/eldorado/prepare also download-checks the first 5 images (checkImage: HTTP + JPEG/PNG/HEIC) -> shown before Publish.
+  The container's network blocks imgur.com and sfunpay.com (env change refused), so image downloads are verified only on Vercel.
+  UI (user: suit both APIs): /auto review table = offer | price | images | GameBoost lane (blue) | Eldorado lane (yellow);
+  each lane = that site's own status, game, id and message (lib/auto/lanes.ts, pure + tested); a per-site summary bar;
+  Publish button says how many go where; GameBoost-only actions grouped in a blue box; row details = shared text/images on
+  the left, a yellow Eldorado panel and a blue GameBoost panel on the right.
+  USER 2026-12-03: "29 HYPERS" = Hypercharge -> DETAIL_SYNONYMS in library.ts (hypercharge: hyper(s); trophies: cups;
+  brawlers: fighters; heirloom: relic(s); legendary skins: legendaries), used for text and FunPay labels; add words there.
+  USER 2026-12-03: screenshots only on imgur AND Eldorado's image check accepts them -> GameBoost gets the game's DEFAULT image
+  (DEFAULT_IMG), marked ("default on GB" badge, warn flag, sheet NOTE "default image (real screenshots only on imgur, used on
+  Eldorado)"); Eldorado still uploads the real imgur screenshots (rows.ts defaultForImgurPatch / imgurAcceptedByEldorado;
+  prepare returns `gameDefaultImage` for imgur rows without applying it). No default image set -> asked once per game.
+  5-IMAGE LIMIT (user chose option A, 2026-12-03): up to 5 screenshots -> all as they are; more -> pictures 1-4 as they are and
+  picture 5 = ONE collage (lib/destinations/eldorado/collage.ts, sharp; grid 2x1 / 2x2 / 3x3 of 800x450 cells, every screenshot
+  whole/letterboxed, JPEG q85) of the next up to 9, uploaded to Eldorado like any picture; beyond 13 left out (warning).
+  offer.ts eldoradoImagePlan is shared by the server and the page. sharp is now a direct dependency (was only Next's).
+  Collage refused -> the offer still goes out with pictures 1-4 and says why.
+  USER 2026-12-03: when the pictures differ per site (collage, default image on GameBoost for imgur offers) the row details show a
+  blue "GameBoost pictures" row and a yellow "Eldorado pictures" row (collage shown as a mini grid "collage of N"); the Images
+  column shows "GB n / ELD n (collage)" (lanes.ts siteImages).
 - If FunPay blocks the server: never loop faster or rotate addresses. Plan A slower + backoff + cache; Plan B capture HTML in the employee's
   browser and send it to the app; Plan C paid fetching service (ask before spending money).
 
@@ -109,6 +207,13 @@ duplicate-title check), signed session cookie, `proxy.ts` auth for all `/api` ro
   server from the delivery setting ("1 hour", "2 days"); max 500 chars (`lib/auto/credentials.ts`).
 - Screenshots only on imgur -> its own flag `imgur_images` (red "imgur" badge + notice), NOT `no_images`, and the game's default
   image is NOT used for them (real screenshots exist; the employee adds other image links).
+- USER 2026-12-17: offers already created on GameBoost (draft or listed) stay EDITABLE on /auto; edits are tracked per row
+  (rows.ts gbChanges / gbFieldsOf) and sent with "Update on GameBoost" (blue box; PATCH /api/gameboost/offers/:id with only the
+  changed fields, description with the seller tag, final rounded price; gameboostPatchOf). "List now" sends pending edits first.
+  Live case: Dota 2 offer 78914396 had a reddit POST link as its image -> GameBoost created it but refused to list ("At least one
+  gallery image is required"). lib/auto/imageLinks.ts imagePageProblem flags page links (reddit, imgur.com/a, postimg.cc,
+  youtube, steam...) in the review, at publish (server) and when saving a default image (also refused if the link answers
+  text/html).
 - Publishing 20 offers in one request hit Vercel's time limit (HTTP 504). POST /api/offers writes the sheet only AFTER all creates,
   so a timeout can leave offers on GameBoost with no sheet row. Fix: the page publishes 3 offers per request (maxDuration 300), and
   /api/auto/publish first looks each title up on GameBoost: if it already exists it is NOT created again and its missing sheet row
@@ -129,6 +234,12 @@ duplicate-title check), signed session cookie, `proxy.ts` auth for all `/api` ro
   phrases match longest-first; leftover empty/unmatched brackets and repeated emoji are tidied. Descriptions: sentences where the
   shop speaks as "we/our" ("seller talk") and shop marketing ("here you will find", "great prices", "how does the deal work"...)
   are dropped; lines left without letters ("1.") are dropped. Checked on real Fortnite offer 82035328 (almost all marketing).
+- USER 2026-12-03 (live offer 69567283, fixture tests/fixtures/real/69567283.html): a how-to-buy / rules SECTION is dropped
+  whole: heading ("How it works", "Safety Rules", "Purchase process", "Instructions", "Warranty", "Правила"...) + the
+  numbered/bulleted/emoji lines under it, up to a plain sentence, a "Label: value" game-detail line or another heading.
+  New seller-policy sentences: "immediately/automatically receive", "receive your (email) login/password/data", "pay for
+  the item", "don't use cheats / share your data...". An "If ... / After ..." part left after a refund clause is cut is
+  dropped too ("policy leftover"). Checked on all saved real offers: only 2 more sentences removed, both seller instructions.
 - GameBoost list fields: a template can describe "x" and "x.*" (item with options); `normalizeSpecs` merges them into ONE array
   field and `shapeAccountData` never sends "x.*" keys and always sends lists as lists (live 422 "linkable_platforms.0 is invalid").
   Cached game specs use key `gameprofile:v2:<id>`.
@@ -141,6 +252,22 @@ duplicate-title check), signed session cookie, `proxy.ts` auth for all `/api` ro
 - FunPay params -> GameBoost fields without AI (`fieldsFromParams`): labels match by subject words ("Email linking" ~
   email_not_linked), negative field names flip yes/no ("Email linked" -> email_not_linked = No), "Any platform" -> all options of a
   multi-choice field or an any/all/cross option; never a guess when two labels match. Checked on real offer 69446008 (Genshin).
+- OPTION NAMES (user 2026-12-17: "EU West" must always be "Europe West", and the AI must not fail on such small naming
+  differences): ONE matcher, lib/optionMatch.ts matchOption, used for GameBoost fields from FunPay (fieldsFromParams,
+  shapeAccountData), the AI's answers (ai/extract validateFields: a near-name is mapped, not rejected), Eldorado list details
+  and Eldorado servers. Steps, each must give exactly ONE option (two = no guess): same text; same words after short forms
+  (WORD_ABBREVIATIONS: eu=europe, euw, eune, na, oce, lan, las, br, tr, jp, kr, me...; "&"/"and"/"server" ignored); option
+  starts with the value; value words inside the option; option words inside the value. VALUE_SYNONYMS for whole values.
+  Checked against FunPay's LoL server filter (EU Nordic & East, EU West, Japan, LAN, LAS, North America, Russia, Turkey).
+- ELDORADO SERVERS (found 2026-12-17): some games' servers are not details but "trade environments": GET
+  /api/library/{gameId}/Account -> tradeEnvironments (LoL: Europe West id 2, Europe Nordic & East 1, ... no Russia). The offer
+  sends the lowest chosen one as augmentedGame.tradeEnvironmentId. library.ts serverOptions/matchServer (FunPay "Server" ->
+  matchOption); prepare shows a required Server picker in the yellow panel when unmatched; publish refuses without a server.
+- Option VALUES with other names (user 2026-12-13): prepare.ts VALUE_SYNONYMS + optionForValue. Genshin "Main character":
+  FunPay "Iter" (Итэр; checked on FunPay's Genshin filter: Iter / Lumine) = GameBoost "Aether (male)", "Lumine" = "Lumine
+  (female)"; an option also matches when its words START with the value ("Lumine" -> "Lumine(female)"), only if unique.
+  Eldorado's Genshin (game 39) has NO main-character detail (checked live), so nothing to map there; Eldorado synonym
+  "adventure rank" ~ "AR" added (FunPay param "AR").
 
 ## AI capacity (2026-11-19 estimate; limits change, check the Groq console)
 - Groq RETIRED llama-3.3-70b-versatile and llama-3.1-8b-instant on 2026-08-16 (live error 2026-11-21: "model does not exist").

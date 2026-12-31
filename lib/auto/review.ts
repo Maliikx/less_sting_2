@@ -2,8 +2,10 @@ import { findViolations } from "../cleaning/clean"
 import { listingProblems, resolvePrice } from "../offerRules"
 import type { Flag, PreparedOffer } from "../pipeline/prepare"
 import { IMGUR_MESSAGE } from "./messages"
+import { imagePageProblem } from "./imageLinks"
 import { roundPrice, roundingMessage } from "./pricing"
 import type { PublishItem } from "../destinations/types"
+import { eldoradoImages, type ResultRow } from "./rows"
 
 /**
  * Re-check one reviewed row after the employee edits it in the table (title, description, images, price, game).
@@ -27,6 +29,8 @@ export function revalidate(row: ReviewRow): ReviewRow {
   else {
     const p = listingProblems({ imageUrls: row.images })
     if (p.length) add("images", p.join("; "))
+    const pages = row.images.map(imagePageProblem).filter((x): x is string => !!x)
+    if (pages.length === row.images.length) add("images", `No real picture: ${pages[0]}`)
   }
   if (row.title.trim().length < 3) add("title", "Title is empty or too short")
   if (row.title.length > 255) add("title", "Title is over 255 characters")
@@ -51,6 +55,25 @@ export function revalidate(row: ReviewRow): ReviewRow {
 export const canPublish = (row: ReviewRow) => row.status === "ready" && !!row.game
 
 /** `key` = the row's own id in the batch (unique even when two rows have the same link). */
+/** The publish item for Eldorado: no GameBoost game needed, imgur screenshots allowed (uploaded to Eldorado). */
+export function eldoradoItemOf(row: ResultRow) {
+  return {
+    ref: row.key,
+    link: row.link,
+    seller: row.seller,
+    title: row.title,
+    description: row.description,
+    images: eldoradoImages(row),
+    priceInput: row.priceInput,
+    sourcePrice: row.sourcePrice,
+    game: row.game || undefined,
+    params: row.params || {},
+    category: row.category,
+    categoryId: row.categoryId,
+    eldorado: row.eldoradoPrep?.status === "ok" ? { gameId: row.eldoradoPrep.game.gameId, attributes: row.eldoradoPrep.attributes, tradeEnvironmentId: row.eldoradoPrep.tradeEnvironmentId } : undefined,
+  }
+}
+
 export function toPublishItem(row: ReviewRow & { key?: string }): PublishItem {
   if (!row.game) throw new Error("no game")
   return {
@@ -64,7 +87,7 @@ export function toPublishItem(row: ReviewRow & { key?: string }): PublishItem {
     sourcePrice: row.sourcePrice,
     accountData: row.accountData,
     defaulted: row.defaulted.map(d => d.key),
-    notes: [...(row.albumImages ? ["album images"] : []), ...(row.defaultImage ? ["default image"] : [])],
+    notes: [...(row.albumImages ? ["album images"] : []), ...(row.defaultForImgur ? ["default image (real screenshots only on imgur, used on Eldorado)"] : row.defaultImage ? ["default image"] : [])],
     game: row.game,
   }
 }
